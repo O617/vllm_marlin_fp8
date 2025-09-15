@@ -331,21 +331,23 @@ __global__ void Marlin(
 
   static constexpr auto w_type = vllm::ScalarType::from_id(w_type_id);
   static constexpr auto s_type = vllm::ScalarType::from_id(s_type_id);
+  constexpr bool is_block_fp8 = w_type == vllm::kFE4M3fn && group_blocks == 8;
   if constexpr (w_type == vllm::kFE2M1f) {
     static_assert(s_type == vllm::kFE4M3fn && group_blocks == 1 ||
                   s_type == vllm::kFE8M0fnu && group_blocks == 2);
-  } else if constexpr (std::is_same<scalar_t, nv_bfloat16>::value) {
-    static_assert(s_type == vllm::kBFloat16);
-  } else if constexpr (std::is_same<scalar_t, half>::value) {
-    static_assert(s_type == vllm::kFloat16);
-  }
-
+  } 
+  // else if constexpr (std::is_same<scalar_t, nv_bfloat16>::value && !is_block_fp8) {
+  //   static_assert(s_type == vllm::kBFloat16);
+  // } else if constexpr (std::is_same<scalar_t, half>::value && !is_block_fp8) {
+  //   static_assert(s_type == vllm::kFloat16);
+  // }
+  // constexpr bool is_block_fp8 = false;
   constexpr bool has_zp = w_type == vllm::kU4 || w_type == vllm::kU8;
   constexpr bool is_int_type = w_type == vllm::kU4 || w_type == vllm::kU8 ||
                                w_type == vllm::kU4B8 || w_type == vllm::kU8B128;
   // see comments of dequant.h for more details
   constexpr bool dequant_skip_flop =
-      w_type == vllm::kFE4M3fn ||
+      (w_type == vllm::kFE4M3fn && !is_block_fp8) ||
       w_type == vllm::kFE2M1f && s_type == vllm::kFE4M3fn ||
       has_zp && !is_zp_float && !std::is_same<scalar_t, nv_bfloat16>::value ||
       has_zp && !is_zp_float && !(w_type == vllm::kU8);
@@ -510,13 +512,15 @@ __global__ void Marlin(
 
   // Scale sizes/strides without act_order
   int s_gl_stride = prob_n / 8;
-  constexpr int s_sh_stride = 16 * thread_n_blocks / 8;
+  constexpr int s_sh_stride = is_block_fp8 ? thread_n_blocks / 8
+                                           : 16 * thread_n_blocks / 8;
   constexpr int s_tb_groups =
       !has_act_order && group_blocks != -1 && group_blocks < thread_k_blocks
           ? thread_k_blocks / group_blocks / (w_type == vllm::kFE2M1f ? 2 : 1)
           : 1;
   constexpr int s_sh_stage = s_tb_groups * s_sh_stride;
-  int s_gl_rd_delta = s_gl_stride;
+  int s_gl_rd_delta = is_block_fp8 ? prob_n / 128
+                                   : s_gl_stride;
 
   // Scale size/strides with act_order
   constexpr int tb_k = 16 * thread_k_blocks;
@@ -571,6 +575,9 @@ __global__ void Marlin(
   if constexpr (!has_act_order) {
     if constexpr (group_blocks == -1) {
       s_gl_rd = s_sh_stride * slice_col + threadIdx.x;
+    } else if constexpr (is_block_fp8) {
+      s_gl_rd = slice_row * thread_k_blocks * prob_n / 128 / 8 +
+                slice_col * thread_n_blocks / 8 + threadIdx.x;
     } else {
       s_gl_rd = s_gl_stride * ((thread_k_blocks * slice_row) / group_blocks) /
                     (w_type == vllm::kFE2M1f ? 2 : 1) +
@@ -616,6 +623,19 @@ __global__ void Marlin(
   else
     s_sh_rd = 8 * ((threadIdx.x / 32) % (thread_n_blocks / 4)) +
               (threadIdx.x % 32) % 4;
+  if constexpr (is_block_fp8) {
+    auto warp_id = threadIdx.x / 32;
+    int n_warps = thread_n_blocks / 4;
+    int warp_row = warp_id / n_warps;
+    s_sh_rd = (warp_id % n_warps) / 2;
+        // if (threadIdx.x == 70 && blockIdx.x == 0) {
+        //   // int tmp_32 = static_cast<int>(reinterpret_cast<int16_t*>(frag_a)[i]);
+        //   // tmp_32 <<= 16;
+        //   // printf("%f \n", reinterpret_cast<float*>(&tmp_32)[0]);
+        //   // printf("%d \n", b_sh_wr_iters);
+        //   printf("%d \n", n_warps);
+        // }
+  }
 
   int bias_sh_rd;
   if constexpr (m_block_size_8) {
@@ -724,18 +744,42 @@ __global__ void Marlin(
   FragA frag_a[2][thread_m_blocks];
   I4 frag_b_quant[2][b_thread_vecs];
   FragC frag_c[thread_m_blocks][4][2];
+  FragC frag_c_tmp[thread_m_blocks][4][2];
   FragS frag_s[2][4];  // No act-order
   FragS frag_bias[2][4];
   FragS act_frag_s[2][4][4];             // For act-order
   int frag_qzp[2][num_ints_per_thread];  // Zero-points
   FragZP frag_zp;                        // Zero-points in fp16
   FragZP frag_zpf[2];                    // Zero-points in fp16 in HQQ
+  float frag_s_[2][4];
 
   // Zero accumulators.
   auto zero_accums = [&]() {
   #pragma unroll
     for (int i = 0; i < thread_m_blocks * 4 * 2 * 4; i++)
       reinterpret_cast<float*>(frag_c)[i] = 0;
+  };
+
+  auto zero_accums_tmp = [&]() {
+  #pragma unroll
+    for (int i = 0; i < thread_m_blocks * 4 * 2 * 4; i++) 
+      reinterpret_cast<float*>(frag_c_tmp)[i] = 0;
+  };
+
+  auto scale_res = [&](const float &scale) {
+    // if (threadIdx.x == 70 && blockIdx.x == 0) {
+    // //   // int tmp_32 = static_cast<int>(reinterpret_cast<int16_t*>(&frag_b0[0])[i]);
+    // //   // tmp_32 <<= 16;
+    // //   // printf("%f \n", reinterpret_cast<float*>(&tmp_32)[0]);
+    //   printf("%f regis\n", scale);
+    // //   // printf("%d \n", b_sh_wr_iters);
+    // //   // printf("%f \n", frag_s_[k % 2][0]);
+    // }
+  #pragma unroll 
+    for (int i = 0; i < thread_m_blocks * 4 * 2 * 4; i++) {
+      reinterpret_cast<float*>(frag_c)[i] += reinterpret_cast<float*>(frag_c_tmp)[i] * scale;
+      reinterpret_cast<float*>(frag_c_tmp)[i] = 0;
+    }
   };
 
   int sh_first_group_id = -1;
@@ -813,6 +857,34 @@ __global__ void Marlin(
           }
         }
       } else {
+        if constexpr (is_block_fp8) {
+          constexpr int NUM_SCALE = (thread_n_blocks + 7) / 8;
+          // constexpr int NUM_THREAD = (NUM_SCALE + 3) / 4;
+          // constexpr int NUM_BYTE = (NUM_SCALE + 3) % 4;
+          int* sh_s_stage = reinterpret_cast<int*>(sh_s) + s_sh_stage * pipe;
+          if (threadIdx.x < NUM_SCALE)
+            cp_async<4>(&sh_s_stage[threadIdx.x], reinterpret_cast<const int*>(scales_ptr) + s_gl_rd);
+          // if (threadIdx.x < NUM_SCALE)
+          //   reinterpret_cast<int*>(sh_s_stage + threadIdx.x)[0] = reinterpret_cast<const int*>(scales_ptr)[s_gl_rd];
+          if constexpr (thread_k_blocks == 4) {
+            s_gl_rd += pipe % 2 == 1 ? s_gl_rd_delta
+                                     : 0;
+          } else {
+            s_gl_rd += s_gl_rd_delta;
+          }
+          // if (threadIdx.x == 70 && blockIdx.x == 0) {
+          // // int tmp_32 = static_cast<int>(reinterpret_cast<int16_t*>(frag_a)[i]);
+          // // tmp_32 <<= 16;
+          // printf("%f glb %d\n", reinterpret_cast<float*>(sh_s_stage)[0], pipe);
+          // // printf("%d \n", pipe * s_sh_stage);
+          // // printf("%p 1\n", sh_s_stage);
+          // // printf("%p \n", sh_a);
+          //   // printf("%d \n", n_warps);
+          // }
+          cp_async_fence();
+          return ;
+        }
+
         if constexpr (group_blocks != -1) {
           int4* sh_s_stage = sh_s + s_sh_stage * pipe;
 
@@ -882,6 +954,7 @@ __global__ void Marlin(
     // shared memory load is fully complete (as it may otherwise be
     // overwritten).
     cp_async_wait<stages - 2>();
+    // cp_async_wait<0>();
     __syncthreads();
   };
 
@@ -893,7 +966,7 @@ __global__ void Marlin(
     for (int i = 0; i < thread_m_blocks; i++)
       ldsm<m_block_size_8 ? 2 : 4, scalar_t>(
           frag_a[k % 2][i], &sh_a_stage[a_sh_rd_trans[k % b_sh_wr_iters][i]]);
-    int4* sh_b_stage = sh_b + b_sh_ stage * pipe;
+    int4* sh_b_stage = sh_b + b_sh_stage * pipe;
 
   #pragma unroll
     for (int i = 0; i < b_thread_vecs; i++) {
@@ -924,6 +997,21 @@ __global__ void Marlin(
     int pipe = full_pipe % stages;
 
     if constexpr (!has_act_order) {
+
+      if constexpr (is_block_fp8) {
+        int* sh_s_stage = reinterpret_cast<int*>(sh_s) + s_sh_stage * pipe;
+        reinterpret_cast<int*>(&frag_s_[k % 2])[0] = sh_s_stage[s_sh_rd];
+        // if (threadIdx.x == 70 && blockIdx.x == 0) {
+        //   // int tmp_32 = static_cast<int>(reinterpret_cast<int16_t*>(frag_a)[i]);
+        //   // tmp_32 <<= 16;
+        //   // printf("%d ", pipe * s_sh_stage);
+        //   printf("%f shared %d\n", reinterpret_cast<float*>(sh_s_stage)[s_sh_rd], pipe);
+        //   // printf("%p 2\n", sh_s_stage);
+        //   // printf("%d \n", b_sh_wr_iters);
+        //     // printf("%d \n", n_warps);
+        //   }
+        return;
+      }
       // No act-order case
       if constexpr (group_blocks == -1) {
         // load only when starting a new slice
@@ -963,7 +1051,7 @@ __global__ void Marlin(
           } else if constexpr (group_blocks == 1 || thread_k_blocks > 4) {
             reinterpret_cast<int2*>(&frag_s[k % 2])[0] =
                 reinterpret_cast<int2*>(
-                    sh_s_stage)[s_s h_rd + cur_group_id * (2 * s_sh_stride)];
+                    sh_s_stage)[s_sh_rd + cur_group_id * (2 * s_sh_stride)];
           } else {
             reinterpret_cast<int2*>(&frag_s[k % 2])[0] =
                 reinterpret_cast<int2*>(
@@ -1238,7 +1326,7 @@ __global__ void Marlin(
                                *reinterpret_cast<scalar_t2*>(&frag_s[k2][j]));
         scale_and_sub<scalar_t>(frag_b0, frag_s[k2][j][0].x, frag_zp[j].x);
         scale_and_sub<scalar_t>(frag_b1, frag_s[k2][j][0].y, frag_zp[j].y);
-      } else if constexpr (group_blocks != -1) {
+      } else if constexpr (group_blocks != -1 && !is_block_fp8) {
         scale<scalar_t>(frag_b0, frag_s[k2][j], 0);
         scale<scalar_t>(frag_b1, frag_s[k2][j], 1);
       }
@@ -1247,12 +1335,28 @@ __global__ void Marlin(
       for (int i = 0; i < thread_m_blocks; i++) {
         if constexpr (m_block_size_8) {
           mma_trans<scalar_t>(frag_a[k2][i], frag_b0, frag_b1, frag_c[i][j][0]);
+        } else if constexpr (is_block_fp8) {
+          mma<scalar_t>(frag_a[k2][i], frag_b0, frag_c_tmp[i][j][0]);
+          mma<scalar_t>(frag_a[k2][i], frag_b1, frag_c_tmp[i][j][1]);
         } else {
           mma<scalar_t>(frag_a[k2][i], frag_b0, frag_c[i][j][0]);
           mma<scalar_t>(frag_a[k2][i], frag_b1, frag_c[i][j][1]);
         }
       }
     }
+    // float tmp;
+    // tmp = frag_s_[k % 2][0];
+    // frag_s_[k % 2][0] = 1;
+    // if (threadIdx.x == 70 && blockIdx.x == 0) {
+      // int tmp_32 = static_cast<int>(reinterpret_cast<int16_t*>(frag_a)[i]);
+      // tmp_32 <<= 16;
+      // printf("%d ", pipe * s_sh_stage);
+      // printf("%p 2\n", sh_s_stage);
+    // if (blockIdx.x == 1)  printf("%d %f %d \n", threadIdx.x, frag_s_[k % 2][0], k);
+        // printf("%d \n", n_warps);
+      // }
+    if constexpr (is_block_fp8)
+      scale_res(frag_s_[k % 2][0]);
   };
 
   // Since we slice across the k dimension of a tile in order to increase the
@@ -1599,6 +1703,9 @@ __global__ void Marlin(
       fetch_to_shared(i, i, i < slice_iters);
     }
 
+    if constexpr (is_block_fp8) 
+      zero_accums_tmp();
+
     zero_accums();
     wait_for_stage();
     init_same_group(0);
@@ -1635,6 +1742,14 @@ __global__ void Marlin(
           wait_for_stage();
           init_same_group(pipe % stages);
         }
+        // if (threadIdx.x == 70 && blockIdx.x == 0) {
+        //   // int tmp_32 = static_cast<int>(reinterpret_cast<int16_t*>(frag_a)[i]);
+        //   // tmp_32 <<= 16;
+        //   // printf("%d ", pipe * s_sh_stage);
+        //   // printf("%p 2\n", sh_s_stage);
+        //   printf("%d \n", b_sh_wr_iters);
+        //     // printf("%d \n", n_warps);
+        //   }
         matmul(k);
       }
       slice_iters--;

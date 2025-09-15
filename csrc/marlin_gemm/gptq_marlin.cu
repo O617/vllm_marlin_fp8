@@ -680,7 +680,7 @@ torch::Tensor gptq_marlin_gemm(
     std::optional<torch::Tensor> const& perm_or_none, torch::Tensor& workspace,
     vllm::ScalarTypeId const& b_q_type_id, int64_t size_m, int64_t size_n,
     int64_t size_k, bool is_k_full, bool use_atomic_add, bool use_fp32_reduce,
-    bool is_zp_float) {
+    bool is_zp_float, bool is_block_fp8) {
   vllm::ScalarType const b_q_type = vllm::ScalarType::from_id(b_q_type_id);
   int pack_factor = 32 / b_q_type.size_bits();
 
@@ -766,10 +766,14 @@ torch::Tensor gptq_marlin_gemm(
   int group_size = -1;
 
   int rank = b_scales.sizes().size();
-  TORCH_CHECK(rank == 2, "b_scales rank = ", rank, " is not 2");
-  TORCH_CHECK(b_scales.size(1) == size_n, "b_scales dim 1 = ", b_scales.size(1),
-              " is not size_n = ", size_n);
-  num_groups = b_scales.size(0);
+  if (is_block_fp8) {
+    num_groups = a.size(1) / 128;
+  } else {
+    TORCH_CHECK(rank == 2, "b_scales rank = ", rank, " is not 2");
+    TORCH_CHECK(b_scales.size(1) == size_n, "b_scales dim 1 = ", b_scales.size(1),
+                " is not size_n = ", size_n);
+    num_groups = b_scales.size(0);
+  }
 
   torch::Tensor g_idx, perm, a_tmp;
   if (g_idx_or_none.has_value() && perm_or_none.has_value()) {
@@ -937,7 +941,8 @@ torch::Tensor gptq_marlin_gemm(
                     "float4_e2m1f only supports group_size == 16 (NVFP4) ",
                     "and group_size == 32 (MXFP4)");
     } else {
-      scales_ptr = b_scales.data_ptr<at::BFloat16>();
+      scales_ptr = is_block_fp8 ? b_scales.data_ptr()
+                                : b_scales.data_ptr<at::BFloat16>();
     }
 
     marlin::marlin_mm<nv_bfloat16>(
