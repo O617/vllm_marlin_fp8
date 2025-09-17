@@ -962,8 +962,3 @@ torch::Tensor gptq_marlin_gemm(
   return c;
 }
 
-// #endif
-
-// TORCH_LIBRARY_IMPL_EXPAND(TORCH_EXTENSION_NAME, CUDA, m) {
-//   m.impl("gptq_marlin_gemm", &gptq_marlin_gemm);
-// }
